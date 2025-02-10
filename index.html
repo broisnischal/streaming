@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Video Upload & Streaming</title>
+    <link
+      href="https://unpkg.com/tailwindcss@^2/dist/tailwind.min.css"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="p-8 bg-gray-100">
+    <div class="max-w-3xl mx-auto">
+      <h1 class="text-3xl font-bold text-center mb-8">
+        Video Upload & Streaming
+      </h1>
+
+      <!-- Upload Section -->
+      <div class="bg-white p-6 rounded-lg shadow-md mb-8">
+        <div class="mb-4">
+          <label class="block text-gray-700 text-sm font-bold mb-2">
+            Select Video File
+          </label>
+          <input
+            type="file"
+            id="videoFile"
+            accept="video/mp4"
+            class="w-full p-2 border rounded"
+          />
+        </div>
+
+        <!-- Upload Progress -->
+        <div class="hidden" id="uploadProgress">
+          <div class="w-full bg-gray-200 rounded-full h-2.5 mb-2">
+            <div
+              id="progressBar"
+              class="bg-blue-600 h-2.5 rounded-full"
+              style="width: 0%"
+            ></div>
+          </div>
+          <div class="text-sm text-gray-600">
+            <span id="progressText">0%</span> -
+            <span id="uploadStatus">Preparing upload...</span>
+          </div>
+        </div>
+
+        <button
+          id="uploadButton"
+          class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded"
+        >
+          Upload Video
+        </button>
+      </div>
+
+      <!-- Video Player -->
+      <div class="bg-white p-6 rounded-lg shadow-md">
+        <h2 class="text-xl font-bold mb-4">Video Player</h2>
+        <video width="640" height="480" controls class="w-full">
+          <source
+            id="videoSource"
+            src="http://localhost:3000/video"
+            type="video/mp4"
+          />
+          Your browser does not support the video tag.
+        </video>
+      </div>
+    </div>
+
+    <script>
+      const chunkSize = 1024 * 1024; // 1MB chunks
+      let isUploading = false;
+
+      // UI Elements
+      const uploadButton = document.getElementById("uploadButton");
+      const fileInput = document.getElementById("videoFile");
+      const progressBar = document.getElementById("progressBar");
+      const progressText = document.getElementById("progressText");
+      const uploadStatus = document.getElementById("uploadStatus");
+      const progressContainer = document.getElementById("uploadProgress");
+
+      async function uploadFile(file) {
+        try {
+          // Show progress UI
+          progressContainer.classList.remove("hidden");
+          isUploading = true;
+
+          // Initialize upload
+          const initResponse = await fetch("/upload/init", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              fileName: file.name,
+              fileSize: file.size,
+              fileType: file.type,
+            }),
+          });
+
+          if (!initResponse.ok) throw new Error("Failed to initialize upload");
+
+          const { uploadId } = await initResponse.json();
+
+          // Get upload status (for resume capability)
+          const statusResponse = await fetch(`/upload/status/${uploadId}`);
+          const { completedChunks = [] } = await statusResponse.json();
+          const uploadedChunks = new Set(completedChunks);
+
+          // Calculate total chunks
+          const totalChunks = Math.ceil(file.size / chunkSize);
+
+          // Upload chunks
+          for (let chunkNumber = 0; chunkNumber < totalChunks; chunkNumber++) {
+            if (!isUploading) {
+              throw new Error("Upload cancelled");
+            }
+
+            if (uploadedChunks.has(chunkNumber)) {
+              updateProgress((uploadedChunks.size / totalChunks) * 100);
+              continue; // Skip already uploaded chunks
+            }
+
+            const start = chunkNumber * chunkSize;
+            const end = Math.min(start + chunkSize, file.size);
+            const chunk = file.slice(start, end);
+
+            const formData = new FormData();
+            formData.append("chunk", chunk);
+
+            try {
+              uploadStatus.textContent = `Uploading chunk ${
+                chunkNumber + 1
+              } of ${totalChunks}`;
+
+              const response = await fetch(`/upload/chunk/${uploadId}`, {
+                method: "POST",
+                headers: {
+                  "X-Chunk-Number": chunkNumber.toString(),
+                },
+                body: formData,
+              });
+
+              if (!response.ok) {
+                throw new Error(`Failed to upload chunk ${chunkNumber}`);
+              }
+
+              uploadedChunks.add(chunkNumber);
+              updateProgress((uploadedChunks.size / totalChunks) * 100);
+            } catch (error) {
+              console.error(`Error uploading chunk ${chunkNumber}:`, error);
+              // Retry logic
+              if (isUploading) {
+                chunkNumber--; // Retry this chunk
+                await new Promise((resolve) => setTimeout(resolve, 1000)); // Wait 1 second before retry
+                continue;
+              }
+              throw error;
+            }
+          }
+
+          // Complete upload
+          uploadStatus.textContent = "Finalizing upload...";
+          await fetch(`/upload/complete/${uploadId}`, { method: "POST" });
+
+          uploadStatus.textContent = "Upload completed successfully!";
+
+          // Refresh video source
+          const videoSource = document.getElementById("videoSource");
+          videoSource.src = `http://localhost:3000/video?t=${Date.now()}`; // Add timestamp to force refresh
+          videoSource.parentElement.load(); // Reload the video element
+        } catch (error) {
+          console.error("Upload failed:", error);
+          uploadStatus.textContent = `Upload failed: ${error.message}`;
+        } finally {
+          isUploading = false;
+          uploadButton.textContent = "Upload Video";
+        }
+      }
+
+      function updateProgress(percent) {
+        const progress = Math.round(percent);
+        progressBar.style.width = `${progress}%`;
+        progressText.textContent = `${progress}%`;
+      }
+
+      uploadButton.addEventListener("click", async () => {
+        const file = fileInput.files[0];
+        if (!file) {
+          alert("Please select a video file first.");
+          return;
+        }
+
+        if (isUploading) {
+          isUploading = false;
+          uploadButton.textContent = "Upload Video";
+          uploadStatus.textContent = "Upload cancelled";
+          return;
+        }
+
+        uploadButton.textContent = "Cancel Upload";
+        await uploadFile(file);
+      });
+
+      // Update button label when file is selected
+      fileInput.addEventListener("change", () => {
+        const file = fileInput.files[0];
+        if (file) {
+          uploadButton.textContent = "Upload Video";
+        }
+      });
+    </script>
+  </body>
+</html>
+<!-- <video width="640" height="480" controls autoplay>
+  <source src="http://localhost:3000/video" type="video/mp4" />
+  Your browser does not support the video tag.
+</video> -->
